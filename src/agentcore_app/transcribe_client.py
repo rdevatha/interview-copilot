@@ -60,9 +60,6 @@ class TranscribeStreamingClient:
         }
         if self.settings.transcribe_enable_speaker_diarization:
             params["show-speaker-label"] = "true"
-            params["number-of-participant-speaker"] = str(
-                self.settings.transcribe_max_speaker_labels
-            )
 
         unsigned_query = urlencode(params, quote_via=quote, safe="-_.~")
         request = AWSRequest(
@@ -102,7 +99,12 @@ class TranscribeStreamingClient:
                 url,
                 timeout=aiohttp.ClientWSTimeout(ws_close=10),
             )
-            logger.info("Connected to Transcribe Streaming")
+            logger.info(
+                "Connected to Transcribe Streaming (lang=%s, sample_rate=%s, diarization=%s)",
+                self.settings.transcribe_language_code,
+                self.settings.transcribe_sample_rate,
+                self.settings.transcribe_enable_speaker_diarization,
+            )
 
             async for msg in self._ws:
                 if not self._running:

@@ -37,66 +37,34 @@ import { SuggestionPanel } from "@/components/live/SuggestionPanel";
 import { ProgressTracker } from "@/components/live/ProgressTracker";
 import { AudioControls } from "@/components/live/AudioControls";
 
-const TARGET_SAMPLE_RATE = 16000;
-const PROCESSOR_BUFFER_SIZE = 4096;
-
-function mixToMono(input: AudioBuffer): Float32Array {
-  const channels = input.numberOfChannels;
-  const mono = new Float32Array(input.length);
-  for (let c = 0; c < channels; c += 1) {
-    const data = input.getChannelData(c);
-    for (let i = 0; i < data.length; i += 1) {
-      mono[i] += data[i] / channels;
-    }
-  }
-  return mono;
+interface BrowserSpeechRecognitionAlternative {
+  transcript: string;
+  confidence?: number;
 }
 
-function downsampleFloat32(
-  input: Float32Array,
-  inputSampleRate: number,
-  targetSampleRate: number,
-): Int16Array {
-  if (targetSampleRate >= inputSampleRate) {
-    const out = new Int16Array(input.length);
-    for (let i = 0; i < input.length; i += 1) {
-      const s = Math.max(-1, Math.min(1, input[i]));
-      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-    }
-    return out;
-  }
-
-  const ratio = inputSampleRate / targetSampleRate;
-  const outLength = Math.max(1, Math.floor(input.length / ratio));
-  const out = new Int16Array(outLength);
-  let outOffset = 0;
-  let inputOffset = 0;
-
-  while (outOffset < outLength) {
-    const nextOffset = Math.floor((outOffset + 1) * ratio);
-    let accum = 0;
-    let count = 0;
-    for (let i = inputOffset; i < nextOffset && i < input.length; i += 1) {
-      accum += input[i];
-      count += 1;
-    }
-    const sample = count > 0 ? accum / count : 0;
-    const clipped = Math.max(-1, Math.min(1, sample));
-    out[outOffset] = clipped < 0 ? clipped * 0x8000 : clipped * 0x7fff;
-    outOffset += 1;
-    inputOffset = nextOffset;
-  }
-  return out;
+interface BrowserSpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: BrowserSpeechRecognitionAlternative;
 }
 
-function pcm16ToBase64(pcm: Int16Array): string {
-  const bytes = new Uint8Array(pcm.buffer);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
+interface BrowserSpeechRecognitionEventLike extends Event {
+  resultIndex: number;
+  results: ArrayLike<BrowserSpeechRecognitionResultLike>;
 }
+
+interface BrowserSpeechRecognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: BrowserSpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: Event & { error?: string }) => void) | null;
+  onend: ((event: Event) => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type BrowserSpeechRecognitionCtor = new () => BrowserSpeechRecognition;
 
 export default function LiveSessionPage() {
   const { id } = useParams<{ id: string }>();
@@ -113,7 +81,7 @@ export default function LiveSessionPage() {
   const endSession = useEndSession();
 
   // ─── WebSocket ─────────────────────────────────────────────────────────────
-  const { connect, disconnect, sendAudio, sendAction } = useWebSocket();
+  const { connect, disconnect, sendTranscript, sendAction } = useWebSocket();
 
   // ─── Store ─────────────────────────────────────────────────────────────────
   const wsStatus = useSessionStore((s) => s.wsStatus);
@@ -136,15 +104,9 @@ export default function LiveSessionPage() {
   const initializedSessionIdRef = useRef<string | null>(null);
   const initialSuggestionRequestedRef = useRef(false);
   const sessionStartEpochMsRef = useRef<number>(Date.now());
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const processingNodesRef = useRef<Array<{
-    source: MediaStreamAudioSourceNode;
-    processor: ScriptProcessorNode;
-    sink: GainNode;
-  }>>([]);
-  const micStreamRef = useRef<MediaStream | null>(null);
-  const systemStreamRef = useRef<MediaStream | null>(null);
-  const isStreamingAudioRef = useRef(false);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const shouldKeepRecognitionRunningRef = useRef(false);
+  const segmentStartSecondsRef = useRef(0);
 
   // ─── Start session and WebSocket on mount ──────────────────────────────────
   useEffect(() => {
@@ -199,7 +161,7 @@ export default function LiveSessionPage() {
           console.warn("[LiveSession] Could not get WebSocket URL; AI copilot unavailable.", wsErr);
         }
 
-        // 3. Start timer (audio capture starts when interviewer clicks Mic On)
+        // 3. Start timer (browser transcription starts when interviewer clicks Mic On)
         const startedAtMs = currentSession.started_at ? Date.parse(currentSession.started_at) : NaN;
         sessionStartEpochMsRef.current = Number.isNaN(startedAtMs)
           ? Date.now()
@@ -217,7 +179,7 @@ export default function LiveSessionPage() {
 
         toast.success("Session started", {
           description: wsConnected
-            ? "AI copilot connected. Click Mic On and share meeting audio to capture both sides."
+            ? "AI copilot connected. Click Mic On to start browser transcription."
             : "Copilot is not available yet. You can still prepare your questions.",
         });
       } catch (err) {
@@ -231,150 +193,136 @@ export default function LiveSessionPage() {
     void init();
   }, [id, navigate, reset, session, sessionLoading]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const stopAudioCapture = useCallback(() => {
-    isStreamingAudioRef.current = false;
+  const elapsedSecondsNow = useCallback(() => {
+    return Math.max(
+      0,
+      (Date.now() - sessionStartEpochMsRef.current) / 1000,
+    );
+  }, []);
 
-    for (const node of processingNodesRef.current) {
-      try {
-        node.processor.onaudioprocess = null;
-        node.source.disconnect();
-        node.processor.disconnect();
-        node.sink.disconnect();
-      } catch {
-        // Ignore teardown errors during shutdown.
-      }
-    }
-    processingNodesRef.current = [];
-
-    for (const track of micStreamRef.current?.getTracks() ?? []) {
-      track.stop();
-    }
-    for (const track of systemStreamRef.current?.getTracks() ?? []) {
-      track.stop();
-    }
-    micStreamRef.current = null;
-    systemStreamRef.current = null;
-
-    const ctx = audioContextRef.current;
-    audioContextRef.current = null;
-    if (ctx && ctx.state !== "closed") {
-      void ctx.close();
+  const stopBrowserTranscription = useCallback(() => {
+    shouldKeepRecognitionRunningRef.current = false;
+    const recognition = recognitionRef.current;
+    recognitionRef.current = null;
+    if (!recognition) return;
+    recognition.onresult = null;
+    recognition.onerror = null;
+    recognition.onend = null;
+    try {
+      recognition.stop();
+    } catch {
+      // Ignore teardown errors when recognizer is already stopped.
     }
   }, []);
+
+  const startBrowserTranscription = useCallback(() => {
+    if (recognitionRef.current) return;
+
+    const win = window as Window & {
+      SpeechRecognition?: BrowserSpeechRecognitionCtor;
+      webkitSpeechRecognition?: BrowserSpeechRecognitionCtor;
+    };
+    const RecognitionCtor =
+      win.SpeechRecognition ?? win.webkitSpeechRecognition;
+    if (!RecognitionCtor) {
+      throw new Error(
+        "Browser speech recognition is not supported. Use Chrome or Edge.",
+      );
+    }
+
+    shouldKeepRecognitionRunningRef.current = true;
+    segmentStartSecondsRef.current = elapsedSecondsNow();
+
+    const startRecognitionInstance = () => {
+      const recognition = new RecognitionCtor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = "en-US";
+
+      recognition.onresult = (event: BrowserSpeechRecognitionEventLike) => {
+        let finalText = "";
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const result = event.results[i];
+          const text = result?.[0]?.transcript?.trim() ?? "";
+          if (!text || !result?.isFinal) continue;
+          finalText = finalText ? `${finalText} ${text}` : text;
+        }
+        if (!finalText || wsStatus !== "connected") return;
+
+        const start = segmentStartSecondsRef.current;
+        const end = Math.max(start + 0.1, elapsedSecondsNow());
+        sendTranscript({
+          speaker: "interviewer",
+          text: finalText,
+          start_time: start.toFixed(2),
+          end_time: end.toFixed(2),
+          confidence: 1,
+          is_final: true,
+        });
+        segmentStartSecondsRef.current = end;
+      };
+
+      recognition.onerror = (event: Event & { error?: string }) => {
+        const errorCode = event.error || "unknown";
+        console.warn("[SpeechRecognition] error:", errorCode);
+        if (errorCode === "not-allowed" || errorCode === "service-not-allowed") {
+          shouldKeepRecognitionRunningRef.current = false;
+          setIsRecording(false);
+          toast.error("Microphone permission denied", {
+            description: "Allow microphone access to continue transcription.",
+          });
+        }
+      };
+
+      recognition.onend = () => {
+        recognitionRef.current = null;
+        if (!shouldKeepRecognitionRunningRef.current) return;
+        if (wsStatus !== "connected") return;
+        window.setTimeout(() => {
+          try {
+            startRecognitionInstance();
+          } catch (err) {
+            shouldKeepRecognitionRunningRef.current = false;
+            setIsRecording(false);
+            toast.error("Transcription stopped", {
+              description:
+                err instanceof Error
+                  ? err.message
+                  : "Failed to restart browser transcription.",
+            });
+          }
+        }, 250);
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    };
+
+    startRecognitionInstance();
+  }, [elapsedSecondsNow, sendTranscript, setIsRecording, wsStatus]);
 
   // Cleanup on page unmount or when switching to another session id.
   useEffect(() => {
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
-      stopAudioCapture();
+      stopBrowserTranscription();
       disconnect();
       reset();
       initialSuggestionRequestedRef.current = false;
       initializedSessionIdRef.current = null;
     };
-  }, [disconnect, id, reset, stopAudioCapture]);
+  }, [disconnect, id, reset, stopBrowserTranscription]);
 
-  const startAudioCapture = useCallback(async () => {
-    if (isStreamingAudioRef.current) return;
-    if (!navigator.mediaDevices?.getUserMedia) {
-      throw new Error("Browser does not support microphone capture.");
-    }
-
-    const micStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-      },
-    });
-    micStreamRef.current = micStream;
-
-    let systemStream: MediaStream | null = null;
-    if (navigator.mediaDevices.getDisplayMedia) {
-      try {
-        systemStream = await navigator.mediaDevices.getDisplayMedia({
-          video: true,
-          audio: true,
-        });
-        systemStreamRef.current = systemStream;
-        // We only need audio from display capture.
-        for (const track of systemStream.getVideoTracks()) {
-          track.enabled = false;
-        }
-      } catch (err) {
-        console.warn("[Audio] system audio capture not enabled", err);
-        toast.warning("Candidate audio was not shared", {
-          description: "Share your meeting tab/window with audio to capture candidate speech.",
-        });
-      }
-    }
-
-    const AudioContextCtor = window.AudioContext || (window as typeof window & {
-      webkitAudioContext?: typeof AudioContext;
-    }).webkitAudioContext;
-    if (!AudioContextCtor) {
-      throw new Error("Browser does not support Web Audio capture.");
-    }
-    const audioContext = new AudioContextCtor();
-    audioContextRef.current = audioContext;
-
-    const attachStream = (stream: MediaStream, channel: "interviewer" | "candidate") => {
-      if (!stream.getAudioTracks().length) return;
-      const source = audioContext.createMediaStreamSource(stream);
-      const processor = audioContext.createScriptProcessor(
-        PROCESSOR_BUFFER_SIZE,
-        1,
-        1,
-      );
-      const sink = audioContext.createGain();
-      sink.gain.value = 0;
-
-      processor.onaudioprocess = (event) => {
-        if (!isStreamingAudioRef.current) return;
-        if (wsStatus !== "connected") return;
-        const mono = mixToMono(event.inputBuffer);
-        const pcm16 = downsampleFloat32(
-          mono,
-          audioContext.sampleRate,
-          TARGET_SAMPLE_RATE,
-        );
-        if (!pcm16.length) return;
-
-        sendAudio({
-          channel,
-          data: pcm16ToBase64(pcm16),
-          sample_rate: TARGET_SAMPLE_RATE,
-        });
-      };
-
-      source.connect(processor);
-      processor.connect(sink);
-      sink.connect(audioContext.destination);
-      processingNodesRef.current.push({ source, processor, sink });
-    };
-
-    attachStream(micStream, "interviewer");
-    if (systemStream && systemStream.getAudioTracks().length > 0) {
-      attachStream(systemStream, "candidate");
-    } else {
-      toast.warning("Mic-only capture active", {
-        description: "Share meeting audio to capture candidate speech as well.",
-      });
-    }
-
-    isStreamingAudioRef.current = true;
-  }, [sendAudio, wsStatus]);
-
-  // If websocket drops while recording, stop capture to avoid local buffering.
+  // If websocket drops while recording, stop transcription to avoid dropped segments.
   useEffect(() => {
     if (wsStatus !== "connected" && isRecording) {
-      stopAudioCapture();
+      stopBrowserTranscription();
       setIsRecording(false);
-      toast.error("Audio capture stopped", {
+      toast.error("Transcription stopped", {
         description: "Connection to copilot was lost. Reconnect and start capture again.",
       });
     }
-  }, [isRecording, setIsRecording, stopAudioCapture, wsStatus]);
+  }, [isRecording, setIsRecording, stopBrowserTranscription, wsStatus]);
 
   useEffect(() => {
     if (wsStatus !== "connected") return;
@@ -385,35 +333,36 @@ export default function LiveSessionPage() {
   }, [wsStatus, suggestions.length, sendAction]);
 
   // ─── Handlers ──────────────────────────────────────────────────────────────
-  const handleToggleRecording = useCallback(async () => {
+  const handleToggleRecording = useCallback(() => {
     if (!isRecording) {
       if (wsStatus !== "connected") {
         toast.error("Copilot is not connected", {
-          description: "Wait for connection before starting audio capture.",
+          description: "Wait for connection before starting transcription.",
         });
         return;
       }
       try {
-        await startAudioCapture();
+        startBrowserTranscription();
         setIsRecording(true);
+        toast.success("Browser transcription started");
       } catch (err) {
-        console.error("Failed to start audio capture:", err);
-        toast.error("Failed to start audio capture", {
-          description: err instanceof Error ? err.message : "Check microphone and screen-share permissions.",
+        console.error("Failed to start browser transcription:", err);
+        toast.error("Failed to start transcription", {
+          description: err instanceof Error ? err.message : "Check microphone permissions.",
         });
-        stopAudioCapture();
+        stopBrowserTranscription();
         setIsRecording(false);
       }
       return;
     }
 
-    stopAudioCapture();
+    stopBrowserTranscription();
     setIsRecording(false);
   }, [
     isRecording,
     setIsRecording,
-    startAudioCapture,
-    stopAudioCapture,
+    startBrowserTranscription,
+    stopBrowserTranscription,
     wsStatus,
   ]);
 
@@ -437,7 +386,7 @@ export default function LiveSessionPage() {
     if (!id) return;
     setIsEnding(true);
     try {
-      stopAudioCapture();
+      stopBrowserTranscription();
       setIsRecording(false);
       await endSession.mutateAsync(id);
       if (timerRef.current) clearInterval(timerRef.current);
@@ -451,7 +400,7 @@ export default function LiveSessionPage() {
       setIsEnding(false);
       setShowEndDialog(false);
     }
-  }, [disconnect, endSession, id, navigate, setIsRecording, stopAudioCapture]);
+  }, [disconnect, endSession, id, navigate, setIsRecording, stopBrowserTranscription]);
 
   // ─── Connection status helpers ─────────────────────────────────────────────
   const isConnected = wsStatus === "connected";

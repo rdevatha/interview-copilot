@@ -1,8 +1,10 @@
 import { useRef, useCallback, useEffect } from "react";
+import { toast } from "sonner";
 import { useSessionStore } from "@/stores/sessionStore";
 import type {
   WsClientMessage,
   WsServerMessage,
+  WsTranscriptEvent,
   WsAudioChunkEvent,
   WsActionType,
 } from "@/types/websocket";
@@ -47,6 +49,9 @@ export function useWebSocket() {
         break;
       case "error":
         console.error(`[WS] Server error (${msg.code}): ${msg.message}`);
+        toast.error("Copilot error", {
+          description: `${msg.code}: ${msg.message}`,
+        });
         break;
     }
   }, []);
@@ -197,6 +202,13 @@ export function useWebSocket() {
     }
   }, []);
 
+  const sendTranscript = useCallback(
+    (data: Omit<WsTranscriptEvent, "type">) => {
+      send({ type: "transcript", ...data });
+    },
+    [send],
+  );
+
   const sendAudio = useCallback(
     (data: Omit<WsAudioChunkEvent, "type">) => {
       send({ type: "audio", ...data });
@@ -218,5 +230,5 @@ export function useWebSocket() {
     };
   }, [disconnect]);
 
-  return { connect, disconnect, sendAudio, sendAction };
+  return { connect, disconnect, sendTranscript, sendAudio, sendAction };
 }

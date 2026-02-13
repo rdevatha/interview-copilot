@@ -269,6 +269,7 @@ async def copilot_ws_fastapi(
 
     segments_since_suggestion = 0
     transcript_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    warned_no_transcribe_client = False
 
     # Initialize Transcribe Streaming client (for audio → text)
     transcribe_clients: dict[str, Any] = {}
@@ -307,8 +308,17 @@ async def copilot_ws_fastapi(
                     ),
                 ),
             }
+            logger.info(
+                "Initialized Transcribe clients for channels: %s",
+                ", ".join(sorted(transcribe_clients.keys())),
+            )
         except Exception:
             logger.exception("Failed to initialize Transcribe Streaming client")
+    else:
+        logger.warning(
+            "ENV=local in runtime; server-side Transcribe disabled for session %s",
+            session_id,
+        )
 
     suggestion_task: asyncio.Task | None = None
     progress_task: asyncio.Task | None = None
@@ -391,6 +401,11 @@ async def copilot_ws_fastapi(
         # Start Transcribe Streaming connections (interviewer + candidate channels)
         for client in transcribe_clients.values():
             transcribe_tasks.append(asyncio.create_task(client.start()))
+        if not transcribe_clients:
+            logger.warning(
+                "No Transcribe clients available; audio events will be ignored (session=%s)",
+                session_id,
+            )
 
         # Send initial progress
         await websocket.send_json(
@@ -443,6 +458,19 @@ async def copilot_ws_fastapi(
                 transcribe_client = transcribe_clients.get(channel)
                 if transcribe_client and audio_data:
                     await transcribe_client.send_audio(audio_data, channel)
+                elif audio_data and not warned_no_transcribe_client:
+                    warned_no_transcribe_client = True
+                    logger.error(
+                        "Received audio but no active Transcribe client (session=%s, channel=%s)",
+                        session_id,
+                        channel,
+                    )
+                    await websocket.send_json(
+                        ErrorEvent(
+                            message="Transcription backend is unavailable for this session.",
+                            code="transcribe_unavailable",
+                        ).model_dump()
+                    )
 
             elif msg_type == "action":
                 action = data.get("action", "")

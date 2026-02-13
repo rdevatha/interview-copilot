@@ -37,11 +37,11 @@ export function AudioControls({ isRecording, onToggle }: AudioControlsProps) {
                 <MicOff className="relative h-4 w-4" />
               )}
             </span>
-            {isRecording ? "Audio On" : "Audio Off"}
+            {isRecording ? "Mic Off" : "Mic On"}
           </Button>
         </TooltipTrigger>
         <TooltipContent>
-          <p>{isRecording ? "Click to stop capture" : "Click to start mic + meeting audio capture"}</p>
+          <p>{isRecording ? "Click to stop browser transcription" : "Click to start browser transcription"}</p>
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>
