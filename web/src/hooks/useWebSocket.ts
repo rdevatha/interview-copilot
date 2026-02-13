@@ -110,7 +110,18 @@ export function useWebSocket() {
     const url = token
       ? `${wsUrl}${wsUrl.includes("?") ? "&" : "?"}token=${token}`
       : wsUrl;
-    const socket = new WebSocket(url);
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(url);
+    } catch (err) {
+      console.error(
+        `[WS] failed to construct socket url=${sanitizeWsUrlForLogs(url)} len=${url.length}`,
+        err,
+      );
+      useSessionStore.getState().setWsStatus("disconnected");
+      scheduleReconnect();
+      return;
+    }
     wsRef.current = socket;
 
     socket.onopen = () => {

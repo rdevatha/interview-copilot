@@ -133,7 +133,7 @@ export default function LiveSessionPage() {
   const [isEnding, setIsEnding] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const hasStartedRef = useRef(false);
+  const initializedSessionIdRef = useRef<string | null>(null);
   const initialSuggestionRequestedRef = useRef(false);
   const sessionStartEpochMsRef = useRef<number>(Date.now());
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -148,10 +148,11 @@ export default function LiveSessionPage() {
 
   // ─── Start session and WebSocket on mount ──────────────────────────────────
   useEffect(() => {
-    if (!id || hasStartedRef.current || sessionLoading) return;
+    if (!id || sessionLoading) return;
     if (!session) return;
+    if (initializedSessionIdRef.current === id) return;
     const currentSession = session;
-    hasStartedRef.current = true;
+    initializedSessionIdRef.current = id;
 
     async function init() {
       try {
@@ -228,33 +229,6 @@ export default function LiveSessionPage() {
     }
 
     void init();
-
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-      isStreamingAudioRef.current = false;
-      for (const node of processingNodesRef.current) {
-        try {
-          node.processor.onaudioprocess = null;
-          node.source.disconnect();
-          node.processor.disconnect();
-          node.sink.disconnect();
-        } catch {
-          // Ignore teardown errors during unmount.
-        }
-      }
-      processingNodesRef.current = [];
-      for (const track of micStreamRef.current?.getTracks() ?? []) track.stop();
-      for (const track of systemStreamRef.current?.getTracks() ?? []) track.stop();
-      micStreamRef.current = null;
-      systemStreamRef.current = null;
-      if (audioContextRef.current && audioContextRef.current.state !== "closed") {
-        void audioContextRef.current.close();
-      }
-      audioContextRef.current = null;
-      disconnect();
-      reset();
-      initialSuggestionRequestedRef.current = false;
-    };
   }, [id, navigate, reset, session, sessionLoading]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const stopAudioCapture = useCallback(() => {
@@ -287,6 +261,18 @@ export default function LiveSessionPage() {
       void ctx.close();
     }
   }, []);
+
+  // Cleanup on page unmount or when switching to another session id.
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+      stopAudioCapture();
+      disconnect();
+      reset();
+      initialSuggestionRequestedRef.current = false;
+      initializedSessionIdRef.current = null;
+    };
+  }, [disconnect, id, reset, stopAudioCapture]);
 
   const startAudioCapture = useCallback(async () => {
     if (isStreamingAudioRef.current) return;
